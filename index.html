@@ -10,13 +10,14 @@ html,body{height:100%;margin:0}
 body{background:var(--bg);display:flex;align-items:center;justify-content:center;padding:12px;box-sizing:border-box}
 canvas{height:100%;max-height:100%;max-width:100%;aspect-ratio:280/540;image-rendering:pixelated;cursor:default}
 </style></head><body>
-<canvas id="c" width="560" height="1080" tabindex="0" aria-label="Type Racer game. Choose a difficulty with keys 1, 2, or 3, then type the displayed words to steer."></canvas>
+<canvas id="c" width="560" height="1080" tabindex="0" aria-label="Type Racer game. Choose a difficulty with keys 1, 2, or 3, then type the displayed words to steer. Press Escape for the menu."></canvas>
 <script>
 const canvas=document.getElementById('c');
 const context=canvas.getContext('2d');
 context.scale(2,2);
 
 const WIDTH=280,HEIGHT=540,ROAD_TOP=40,ROAD_BOTTOM=450,CAR_TOP=368;
+const SPEED_STEP_SECONDS=40,MAX_SPEED=10;
 const LANE_X=[66.67,140,213.33];
 const FONT='ui-monospace,Menlo,Consolas,"Courier New",monospace';
 const BUILDING_HEIGHTS=[68,90,74,96,62];
@@ -28,6 +29,25 @@ const DIFFICULTIES=[
   {name:'HARD',description:'5 and 6-letter words',color:'#ef7d57'}
 ];
 const DIFFICULTY_BUTTONS=DIFFICULTIES.map((_,index)=>[40,190+index*64,200,52]);
+const CAR_STYLES=[
+  {name:'CRIMSON',body:'#b13e53',stripe:'#f4f4f4'},
+  {name:'TURBO BLUE',body:'#3b5dc9',stripe:'#73eff7'},
+  {name:'SUNSET',body:'#ef7d57',stripe:'#ffcd75'}
+];
+const CAR_STYLE_BUTTONS=CAR_STYLES.map((_,index)=>[28+index*84,172,72,76]);
+const MENU_BACK_BUTTON=[40,414,200,44];
+const SHARE_BUTTON=[40,145,200,36];
+const RIVAL_STYLE={body:'#566c86',stripe:'#ff5c5c'};
+const OBSTACLE_INTERVALS=[[300,2],[240,3],[180,5],[120,7],[60,10]];
+const PIXEL_GLYPHS={
+  ' ':'00000000000000000000000000000000000',
+  '!':'00100001000010000100001000000000100',
+  A:'01110100011000111111100011000110001',C:'01111100001000010000100001000001111',
+  E:'11111100001000011110100001000011111',H:'10001100011000111111100011000110001',
+  P:'11110100011000111110100001000010000',R:'11110100011000111110100101000110001',
+  S:'01111100001000001110000010000111110',T:'11111001000010000100001000010000100',
+  Y:'10001100010101000100001000010000100'
+};
 const splitWords=words=>words.split(' ');
 const wordsByLength={
   3:splitWords('cat dog sun sky fox car bus map pen cup hat bed toy red box fan jam kid log mud nut owl pig rug sit tip van web yes zip ant bat'),
@@ -37,11 +57,26 @@ const wordsByLength={
 };
 
 const state={
-  phase:'start',difficulty:1,score:0,bestScore:0,lane:1,carX:140,coins:[],
+  phase:'start',difficulty:1,score:0,bestScore:0,lane:1,carX:140,coins:[],obstacles:[],
   leftWord:'',rightWord:'',activeWord:null,typedLength:0,recentWords:[],
   runTime:0,clock:0,scroll:0,distanceSinceTrail:0,nextTrailDistance:60,
-  errorFlash:0,speedNotice:0,lastSpeed:1,lastFrame:0,crashDirection:0,crashTime:0
+  errorFlash:0,speedNotice:0,lastSpeed:1,lastFrame:0,crashDirection:0,crashTime:0,
+  carStyle:0,previousPhase:'start',nextObstacleAt:60,shareNotice:'',crashSnapshot:null
 };
+
+const obstacleInterval=seconds=>OBSTACLE_INTERVALS.find(([start])=>seconds>=start)?.[1];
+console.assert(obstacleInterval(59)===undefined&&obstacleInterval(60)===10&&obstacleInterval(300)===2);
+console.assert([...'TYPE RACERCRASH!'].every(character=>PIXEL_GLYPHS[character]));
+
+function pixelText(value,x,y,scale,color,target=context){
+  const startX=Math.round(x-(value.length*6-1)*scale/2);
+  target.fillStyle=color;
+  [...value].forEach((character,index)=>{
+    [...PIXEL_GLYPHS[character]].forEach((pixel,pixelIndex)=>{
+      if(pixel==='1')target.fillRect(startX+(index*6+pixelIndex%5)*scale,y+Math.floor(pixelIndex/5)*scale,scale,scale);
+    });
+  });
+}
 
 function wordFrequency(entry){
   return +(entry.tags?.find(tag=>tag.startsWith('f:'))?.slice(2)||0);
@@ -105,18 +140,24 @@ async function startGame(difficulty){
   state.phase='loading';
   await wordsReady;
   Object.assign(state,{
-    phase:'play',difficulty,score:0,lane:1,carX:140,coins:[],runTime:0,scroll:0,
-    distanceSinceTrail:0,nextTrailDistance:60,errorFlash:0,speedNotice:0,lastSpeed:1
+    phase:'play',difficulty,score:0,lane:1,carX:140,coins:[],obstacles:[],runTime:0,scroll:0,
+    distanceSinceTrail:0,nextTrailDistance:60,errorFlash:0,speedNotice:0,lastSpeed:1,nextObstacleAt:60,shareNotice:'',crashSnapshot:null
   });
   resetTyping();
   replaceWords();
 }
 
 function crash(direction){
+  const snapshot=document.createElement('canvas');
+  snapshot.width=canvas.width;
+  snapshot.height=canvas.height;
+  snapshot.getContext('2d').drawImage(canvas,0,0);
+  state.crashSnapshot=snapshot;
   state.phase='over';
   state.crashDirection=direction;
   state.crashTime=0;
   state.errorFlash=0;
+  state.shareNotice='';
   state.bestScore=Math.max(state.bestScore,state.score);
   resetTyping();
 }
@@ -153,9 +194,89 @@ function handleTypedLetter(letter){
   state.errorFlash=.2;
 }
 
+function scoreShareText(score,difficulty,lane,runTime){
+  const minutes=Math.floor(runTime/60);
+  const seconds=Math.floor(runTime%60).toString().padStart(2,'0');
+  return `Type Racer — Final score: ${score}. ${DIFFICULTIES[difficulty].name} mode, ${['left','center','right'][lane]} lane, ${minutes}:${seconds}. https://race-typing.pages.dev`;
+}
+
+console.assert(scoreShareText(120,1,0,65).includes('120')&&scoreShareText(120,1,0,65).includes('1:05'));
+
+function createScoreCard(){
+  const card=document.createElement('canvas');
+  card.width=card.height=1080;
+  const cardContext=card.getContext('2d');
+  const centerText=(value,y,size,color)=>{
+    cardContext.font=`bold ${size}px ${FONT}`;
+    cardContext.fillStyle=color;
+    cardContext.textAlign='center';
+    cardContext.fillText(value,540,y);
+  };
+  const minutes=Math.floor(state.runTime/60);
+  const seconds=Math.floor(state.runTime%60).toString().padStart(2,'0');
+  cardContext.drawImage(state.crashSnapshot||canvas,0,300,560,560,0,0,1080,1080);
+  cardContext.fillStyle='rgba(15,16,32,.58)';
+  cardContext.fillRect(0,0,1080,1080);
+  cardContext.fillStyle='#566c86';
+  cardContext.fillRect(24,24,1032,1032);
+  cardContext.clearRect(48,48,984,984);
+  cardContext.drawImage(state.crashSnapshot||canvas,0,300,560,560,48,48,984,984);
+  cardContext.fillStyle='rgba(15,16,32,.62)';
+  cardContext.fillRect(48,48,984,984);
+  cardContext.fillStyle='#29366f';
+  cardContext.fillRect(72,72,936,160);
+  pixelText('TYPE RACER',540,112,13,'#ffcd75',cardContext);
+  centerText('FINAL SCORE',360,46,'#94b0c2');
+  centerText(String(state.score).padStart(4,'0'),540,170,'#f4f4f4');
+  cardContext.fillStyle='#566c86';
+  cardContext.fillRect(160,640,760,8);
+  centerText(`TIME ${minutes}:${seconds}`,760,52,'#73eff7');
+  centerText('race-typing.pages.dev',960,44,'#a7f070');
+  return card;
+}
+
+async function shareScore(){
+  const shareData={
+    title:'Type Racer score',
+    text:scoreShareText(state.score,state.difficulty,state.lane,state.runTime)
+  };
+  try{
+    const blob=await new Promise(resolve=>createScoreCard().toBlob(resolve,'image/png'));
+    if(!blob)throw Error('Could not create score card');
+    const file=new File([blob],'type-racer-score.png',{type:'image/png'});
+    if(navigator.share&&navigator.canShare?.({files:[file]})){
+      shareData.files=[file];
+      await navigator.share(shareData);
+      state.shareNotice='SCORE SHARED!';
+    }else{
+      const url=URL.createObjectURL(blob);
+      const link=document.createElement('a');
+      link.href=url;
+      link.download=file.name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+      navigator.clipboard?.writeText(shareData.text).catch(()=>{});
+      state.shareNotice='CARD DOWNLOADED!';
+    }
+  }catch(error){
+    if(error.name!=='AbortError')state.shareNotice='SHARING UNAVAILABLE';
+  }
+}
+
 function handleKeyDown(event){
   if(event.ctrlKey||event.metaKey||event.altKey)return;
   const key=event.key.toLowerCase();
+  if(state.phase==='menu'){
+    if(key==='escape')state.phase=state.previousPhase;
+    return;
+  }
+  if(key==='escape'){
+    state.previousPhase=state.phase;
+    state.phase='menu';
+    return;
+  }
   if(state.phase==='start'){
     if(/^[123]$/.test(key))startGame(+key-1);
     return;
@@ -169,10 +290,27 @@ function handleKeyDown(event){
 }
 
 function handleCanvasClick(event){
-  if(state.phase!=='start'&&!(state.phase==='over'&&state.crashTime>.7))return;
   const bounds=canvas.getBoundingClientRect();
   const x=(event.clientX-bounds.left)/bounds.width*WIDTH;
   const y=(event.clientY-bounds.top)/bounds.height*HEIGHT;
+  if(state.phase==='menu'){
+    if(x<=40&&y<=40){state.phase=state.previousPhase;return;}
+    CAR_STYLE_BUTTONS.forEach((button,index)=>{
+      if(x>=button[0]&&x<=button[0]+button[2]&&y>=button[1]&&y<=button[1]+button[3])state.carStyle=index;
+    });
+    if(x>=MENU_BACK_BUTTON[0]&&x<=MENU_BACK_BUTTON[0]+MENU_BACK_BUTTON[2]&&y>=MENU_BACK_BUTTON[1]&&y<=MENU_BACK_BUTTON[1]+MENU_BACK_BUTTON[3])state.phase=state.previousPhase;
+    return;
+  }
+  if(x<=40&&y<=40){
+    state.previousPhase=state.phase;
+    state.phase='menu';
+    return;
+  }
+  if(state.phase!=='start'&&!(state.phase==='over'&&state.crashTime>.7))return;
+  if(state.phase==='over'&&x>=SHARE_BUTTON[0]&&x<=SHARE_BUTTON[0]+SHARE_BUTTON[2]&&y>=SHARE_BUTTON[1]&&y<=SHARE_BUTTON[1]+SHARE_BUTTON[3]){
+    shareScore();
+    return;
+  }
   DIFFICULTY_BUTTONS.forEach((button,index)=>{
     if(x>=button[0]&&x<=button[0]+button[2]&&y>=button[1]&&y<=button[1]+button[3])startGame(index);
   });
@@ -187,6 +325,13 @@ function spawnCoinTrail(){
   for(let index=0;index<count;index++)state.coins.push({lane,y:ROAD_TOP-index*36});
   state.distanceSinceTrail=0;
   state.nextTrailDistance=count*36+60+Math.random()*100;
+}
+
+function spawnObstacles(){
+  const randomLane=Math.random()*3|0;
+  const lanes=state.difficulty===0?[randomLane]:[0,1,2].filter(lane=>lane!==randomLane);
+  lanes.forEach(lane=>state.obstacles.push({lane,y:ROAD_TOP-60}));
+  state.nextObstacleAt+=obstacleInterval(state.runTime);
 }
 
 function fill(color,x,y,width,height){
@@ -244,8 +389,7 @@ function drawBuildings(x,colors,offset){
   }
 }
 
-function drawCar(x,showSkids){
-  const y=CAR_TOP;
+function drawCar(x,showSkids,style=CAR_STYLES[state.carStyle],y=CAR_TOP){
   if(showSkids){
     fill('#161a2b',x-20,y+56,4,12);
     fill('#161a2b',x-20,y+72,4,10);
@@ -253,8 +397,8 @@ function drawCar(x,showSkids){
     fill('#161a2b',x+16,y+72,4,10);
   }
   for(const [offsetX,offsetY] of [[-21,6],[15,6],[-21,40],[15,40]])fill('#0f1020',x+offsetX,y+offsetY,6,14);
-  fill('#b13e53',x-16,y,32,60);
-  fill('#f4f4f4',x-3,y,6,60);
+  fill(style.body,x-16,y,32,60);
+  fill(style.stripe,x-3,y,6,60);
   fill('#73eff7',x-12,y+16,24,12);
   fill('#73eff7',x-12,y+42,24,8);
   fill('#ffcd75',x-14,y-3,6,4);
@@ -281,6 +425,10 @@ function drawCoins(){
     fill('#ffcd75',x-7,y-5,14,10);
     fill('#ef7d57',x-2,y-4,4,8);
   }
+}
+
+function drawObstacles(){
+  state.obstacles.forEach(obstacle=>drawCar(LANE_X[obstacle.lane],false,RIVAL_STYLE,Math.round(obstacle.y)));
 }
 
 function drawCrash(){
@@ -345,6 +493,31 @@ function drawDifficultyButtons(){
   });
 }
 
+function drawMenu(){
+  if(state.phase!=='menu')return;
+  fill('#1a1c2c',0,ROAD_TOP,WIDTH,500);
+  text('GARAGE',140,88,26,'#ffcd75');
+  text('Choose your ride',140,114,12,'#94b0c2');
+  CAR_STYLE_BUTTONS.forEach((button,index)=>{
+    const style=CAR_STYLES[index];
+    fill('#29366f',button[0],button[1],button[2],button[3]);
+    context.lineWidth=2;
+    context.strokeStyle=index===state.carStyle?'#a7f070':'#566c86';
+    context.strokeRect(button[0]+1,button[1]+1,button[2]-2,button[3]-2);
+    drawCar(button[0]+36,false,style,button[1]+6);
+    text(style.name,button[0]+36,button[1]+66,8,index===state.carStyle?'#a7f070':'#f4f4f4');
+  });
+  text('HOW TO PLAY',140,298,14,'#73eff7');
+  text('Type the left or right word to steer',140,326,11,'#f4f4f4');
+  text('Collect coins. Avoid rival cars.',140,346,11,'#94b0c2');
+  text('ESC opens and closes this menu',140,366,10,'#94b0c2');
+  fill('#29366f',...MENU_BACK_BUTTON);
+  context.lineWidth=2;
+  context.strokeStyle='#ffcd75';
+  context.strokeRect(MENU_BACK_BUTTON[0]+1,MENU_BACK_BUTTON[1]+1,MENU_BACK_BUTTON[2]-2,MENU_BACK_BUTTON[3]-2);
+  text('BACK TO RACE',140,442,14,'#f4f4f4');
+}
+
 function drawOverlay(){
   const showOverlay=state.phase==='start'||state.phase==='loading'||state.phase==='over'&&state.crashTime>.7;
   if(!showOverlay)return;
@@ -354,19 +527,26 @@ function drawOverlay(){
     return;
   }
   if(state.phase==='over'){
-    text('CRASH!',140,100,28,'#ff5c5c');
+    pixelText('CRASH!',140,68,5,'#ff5c5c');
     text(`SCORE ${state.score}  BEST ${state.bestScore}`,140,132,13,'#f4f4f4');
-    text('Pick a level to race again',140,160,12,'#94b0c2');
   }else{
-    text('TYPE RACER',140,120,26,'#ffcd75');
+    pixelText('TYPE RACER',140,94,4,'#ffcd75');
     text('Type the words to steer',140,148,12,'#94b0c2');
   }
   drawDifficultyButtons();
-  text('Press 1, 2 or 3',140,420,12,'#94b0c2');
+  if(state.phase==='over'){
+    fill('#29366f',...SHARE_BUTTON);
+    context.lineWidth=2;
+    context.strokeStyle='#73eff7';
+    context.strokeRect(SHARE_BUTTON[0]+1,SHARE_BUTTON[1]+1,SHARE_BUTTON[2]-2,SHARE_BUTTON[3]-2);
+    text(state.shareNotice||'SHARE SCORE',140,169,13,state.shareNotice?'#a7f070':'#f4f4f4');
+  }else{
+    text('Press 1, 2 or 3',140,420,12,'#94b0c2');
+  }
 }
 
 function render(){
-  const speed=1+.5*Math.floor(state.runTime/90);
+  const speed=Math.min(MAX_SPEED,1+.5*Math.floor(state.runTime/SPEED_STEP_SECONDS));
   fill('#1a1c2c',0,0,WIDTH,HEIGHT);
   context.save();
   context.beginPath();
@@ -374,13 +554,16 @@ function render(){
   context.clip();
   drawRoad();
   drawCoins();
+  drawObstacles();
   if(state.phase==='over')drawCrash();
   else drawCar(Math.round(state.carX),Math.floor(state.clock/.3)%2===0);
   if(state.speedNotice>0)text(`SPEED x${speed.toFixed(1)}`,140,100,14,'#73eff7');
   context.restore();
+  if(state.phase==='over')state.crashSnapshot.getContext('2d').drawImage(canvas,0,0);
   drawHeader();
   drawControls();
   drawOverlay();
+  drawMenu();
   context.lineWidth=4;
   context.strokeStyle='#566c86';
   context.strokeRect(2,2,WIDTH-4,HEIGHT-4);
@@ -390,7 +573,7 @@ function update(deltaTime){
   const running=state.phase==='play';
   state.clock+=deltaTime;
   if(running)state.runTime+=deltaTime;
-  const speed=1+.5*Math.floor(state.runTime/90);
+  const speed=Math.min(MAX_SPEED,1+.5*Math.floor(state.runTime/SPEED_STEP_SECONDS));
   if(speed>state.lastSpeed){
     state.speedNotice=1.5;
     state.lastSpeed=speed;
@@ -404,7 +587,14 @@ function update(deltaTime){
   if(!running)return;
   state.distanceSinceTrail+=scrollSpeed;
   if(state.distanceSinceTrail>=state.nextTrailDistance)spawnCoinTrail();
+  if(state.runTime>=state.nextObstacleAt)spawnObstacles();
   state.carX+=(LANE_X[state.lane]-state.carX)*Math.min(1,deltaTime*14);
+  state.obstacles.forEach(obstacle=>obstacle.y+=scrollSpeed);
+  state.obstacles=state.obstacles.filter(obstacle=>obstacle.y<ROAD_BOTTOM+60);
+  if(state.obstacles.some(obstacle=>Math.abs(state.carX-LANE_X[obstacle.lane])<26&&obstacle.y+60>=CAR_TOP&&obstacle.y<=CAR_TOP+60)){
+    crash(state.carX<140?-1:1);
+    return;
+  }
   state.coins.forEach(coin=>coin.y+=scrollSpeed);
   state.coins=state.coins.filter(coin=>{
     if(coin.y>ROAD_BOTTOM+10)return false;
